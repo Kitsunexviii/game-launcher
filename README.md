@@ -1,13 +1,13 @@
-# Game Detector & Timed Launcher
+# Discord Game Status & Detector
 
-A lightweight, dark-mode Windows desktop tool for automatically detecting currently playing PC games, saving them to a local library, and launching them with a custom countdown timer.
+A lightweight, dark-mode Windows desktop tool for detecting games you're playing, searching Steam games, and displaying them on your **Discord status** for a chosen duration — **without launching the actual game**.
 
 ## Features
 
-- **Automatic Game Detection:** Detects currently running games on Windows and extracts **Game Name**, **Executable**, **Method** (`Steam` / `Exe`), and **App ID** (via Steam manifests, `steam_appid.txt`, and Steam's `RunningAppID`).
-- **One-Click Capture & Steam Import:** Capture your active game, pick from any running app, or bulk-import your installed Steam library.
-- **Games Library & Play Queue:** Search, filter (`All` / `Exe` / `Steam`), multi-select, edit, delete, and queue games with automatic local persistence (`games_library.json`).
-- **Timed Play Controls:** Set a custom play duration (hours & minutes, or quick `15m` / `30m` / `60m` presets), launch selected or queued games, view a live countdown timer, and automatically stop them when time expires.
+- **Discord Status Without Launching Games:** Uses Discord's local Rich Presence IPC so your selected game shows as "Playing ..." on your Discord profile for your chosen duration (hours & minutes or `15m` / `30m` / `60m` presets), then clears automatically when the timer ends.
+- **Built-In Steam Search:** Search for games on Steam right inside the app with fuzzy matching close to your text, automatically enriched with Discord App IDs and executables.
+- **App-ID-Only Game Detection:** Automatically detects running games that have a real Discord/Steam App ID (filtering out non-game apps like Spotify, browsers, and utilities).
+- **Games Library & Status Queue:** Save captured or searched games locally in `games_library.json`, filter by `All` / `Exe` / `Steam`, and queue games to display on Discord.
 
 ## Running from Source
 
@@ -17,4 +17,4 @@ Requires Python 3.10+ on Windows (zero external dependencies):
 python main.py
 ```
 
-Or double-click `run.bat`.
+Or download `GameLauncher.exe` from the **Releases** page.

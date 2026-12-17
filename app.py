@@ -1,14 +1,16 @@
-"""Modern dark-mode Tkinter GUI for the Game Detector & Timed Launcher."""
+"""Modern dark-mode Tkinter GUI for Discord Game Status & Steam Search."""
 
 from __future__ import annotations
 
 import ctypes
 import os
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from catalog import CatalogGame, GameCatalogService
 from detector import GameDetector
-from launcher import TimedGameLauncher
+from launcher import TimedStatusManager
 from models import DetectedProcess, GameEntry
 from storage import GameLibraryStore
 
@@ -37,12 +39,11 @@ FONT_FAMILY = "Segoe UI"
 
 
 def _enable_windows_dark_titlebar(window: tk.Tk | tk.Toplevel) -> None:
-    """Apply native Windows 10/11 dark titlebar styling when available."""
     try:
         window.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
         val = ctypes.c_int(1)
-        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE
+        for attr in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
             )
@@ -83,11 +84,11 @@ def _make_button(
 
     def _on_enter(_e) -> None:
         if btn["state"] != "disabled":
-            btn.configure(bg=hover_bg)
+            btn.configure(bg=btn._hover_bg)  # type: ignore[attr-defined]
 
     def _on_leave(_e) -> None:
         if btn["state"] != "disabled":
-            btn.configure(bg=bg)
+            btn.configure(bg=btn._default_bg)  # type: ignore[attr-defined]
 
     btn.bind("<Enter>", _on_enter)
     btn.bind("<Leave>", _on_leave)
@@ -121,37 +122,17 @@ class GameEditorDialog(tk.Toplevel):
         self.appid_var = tk.StringVar(value=initial.app_id if initial else "")
 
         self._add_field(container, "Game Name", self.name_var)
+        self._add_field(container, "Executable Name (e.g. ddlc.exe)", self.exe_var)
 
-        # Full executable path with Browse button
-        lbl = tk.Label(
-            container, text="Executable Path (.exe)", bg=BG_CARD, fg=TEXT_SECONDARY,
-            font=(FONT_FAMILY, 9, "bold"), anchor="w"
-        )
-        lbl.pack(fill="x", padx=14, pady=(10, 3))
-        path_row = tk.Frame(container, bg=BG_CARD)
-        path_row.pack(fill="x", padx=14)
-        path_entry = tk.Entry(
-            path_row, textvariable=self.path_var, bg=BG_SURFACE, fg=TEXT_PRIMARY,
-            insertbackground=TEXT_PRIMARY, relief="flat", font=(FONT_FAMILY, 10),
-            highlightbackground=BORDER, highlightthickness=1, highlightcolor=ACCENT_INDIGO,
-        )
-        path_entry.pack(side="left", fill="x", expand=True, ipady=6)
-        _make_button(
-            path_row, "Browse...", self._browse_exe, padx=10, pady=5
-        ).pack(side="left", padx=(8, 0))
-
-        self._add_field(container, "Executable Name (e.g. game.exe)", self.exe_var)
-
-        # Method selector
         lbl_m = tk.Label(
-            container, text="Launch Method", bg=BG_CARD, fg=TEXT_SECONDARY,
+            container, text="Method", bg=BG_CARD, fg=TEXT_SECONDARY,
             font=(FONT_FAMILY, 9, "bold"), anchor="w"
         )
         lbl_m.pack(fill="x", padx=14, pady=(10, 3))
         method_row = tk.Frame(container, bg=BG_CARD)
         method_row.pack(fill="x", padx=14)
         for m in ("Exe", "Steam"):
-            rb = tk.Radiobutton(
+            tk.Radiobutton(
                 method_row,
                 text=m,
                 value=m,
@@ -162,12 +143,10 @@ class GameEditorDialog(tk.Toplevel):
                 activebackground=BG_CARD,
                 activeforeground=TEXT_PRIMARY,
                 font=(FONT_FAMILY, 10),
-            )
-            rb.pack(side="left", padx=(0, 16))
+            ).pack(side="left", padx=(0, 16))
 
-        self._add_field(container, "App ID (Steam App ID or Platform ID)", self.appid_var)
+        self._add_field(container, "Discord App ID (used for Discord status)", self.appid_var)
 
-        # Action buttons
         btn_row = tk.Frame(container, bg=BG_CARD)
         btn_row.pack(fill="x", padx=14, pady=(16, 14))
         _make_button(
@@ -177,7 +156,7 @@ class GameEditorDialog(tk.Toplevel):
             btn_row, "Save Game", self._on_save, bg=ACCENT_INDIGO, hover_bg=ACCENT_INDIGO_HOVER
         ).pack(side="right", padx=(0, 8))
 
-        self.geometry("470x375")
+        self.geometry("460x325")
         self.bind("<Return>", lambda _e: self._on_save())
         self.bind("<Escape>", lambda _e: self.destroy())
         self.wait_visibility()
@@ -196,34 +175,19 @@ class GameEditorDialog(tk.Toplevel):
         entry.pack(fill="x", padx=14, ipady=6)
         return entry
 
-    def _browse_exe(self) -> None:
-        chosen = filedialog.askopenfilename(
-            parent=self,
-            title="Select Game Executable",
-            filetypes=[("Executables", "*.exe"), ("All files", "*.*")],
-        )
-        if chosen:
-            self.path_var.set(chosen)
-            exe_name = os.path.basename(chosen)
-            self.exe_var.set(exe_name)
-            if not self.name_var.get().strip():
-                stem = os.path.splitext(exe_name)[0].replace("_", " ").replace("-", " ")
-                self.name_var.set(stem.strip())
-
     def _on_save(self) -> None:
         name = self.name_var.get().strip()
-        exe_path = self.path_var.get().strip()
-        executable = self.exe_var.get().strip() or (os.path.basename(exe_path) if exe_path else "")
+        executable = self.exe_var.get().strip()
         method = self.method_var.get().strip() or "Exe"
         app_id = self.appid_var.get().strip()
 
         if not name:
             messagebox.showwarning("Missing Name", "Please enter a Game Name.", parent=self)
             return
-        if not executable and not app_id:
+        if not app_id:
             messagebox.showwarning(
-                "Missing Details",
-                "Please provide an Executable / Path or an App ID.",
+                "Missing App ID",
+                "Please enter a Discord App ID (or use 'Search Steam' to find it automatically).",
                 parent=self,
             )
             return
@@ -235,7 +199,7 @@ class GameEditorDialog(tk.Toplevel):
                 executable=executable,
                 method=method,
                 app_id=app_id,
-                exe_path=exe_path,
+                exe_path=self.path_var.get().strip(),
             )
         else:
             self.result = GameEntry(
@@ -243,22 +207,22 @@ class GameEditorDialog(tk.Toplevel):
                 executable=executable,
                 method=method,
                 app_id=app_id,
-                exe_path=exe_path,
+                exe_path=self.path_var.get().strip(),
             )
         self.destroy()
 
 
-class RunningAppsDialog(tk.Toplevel):
-    """Modal dialog showing all visible running applications to capture as a game."""
+class RunningGamesDialog(tk.Toplevel):
+    """Modal dialog showing ONLY running games that have a valid App ID."""
 
-    def __init__(self, parent: tk.Tk, apps: list[DetectedProcess]) -> None:
+    def __init__(self, parent: tk.Tk, games: list[DetectedProcess]) -> None:
         super().__init__(parent)
-        self.title("Pick Running Application")
+        self.title("Running Games (with App ID)")
         self.configure(bg=BG_WINDOW)
         self.transient(parent)
         self.grab_set()
         self.result: DetectedProcess | None = None
-        self._apps = apps
+        self._games = games
 
         _enable_windows_dark_titlebar(self)
 
@@ -267,7 +231,7 @@ class RunningAppsDialog(tk.Toplevel):
 
         tk.Label(
             card,
-            text="Select a running app to capture its Game Name, Executable, Method, and App ID:",
+            text="Showing only running games with a detected App ID:",
             bg=BG_CARD,
             fg=TEXT_SECONDARY,
             font=(FONT_FAMILY, 9),
@@ -280,17 +244,17 @@ class RunningAppsDialog(tk.Toplevel):
         self.tree.heading("executable", text="EXECUTABLE")
         self.tree.heading("method", text="METHOD")
         self.tree.heading("app_id", text="APP ID")
-        self.tree.column("name", width=230, anchor="w")
-        self.tree.column("executable", width=160, anchor="w")
+        self.tree.column("name", width=220, anchor="w")
+        self.tree.column("executable", width=150, anchor="w")
         self.tree.column("method", width=70, anchor="center")
-        self.tree.column("app_id", width=110, anchor="w")
+        self.tree.column("app_id", width=155, anchor="w")
 
-        for idx, app in enumerate(apps):
+        for idx, g in enumerate(games):
             self.tree.insert(
                 "", "end", iid=str(idx),
-                values=(app.name, app.executable, app.method, app.app_id or "—"),
+                values=(g.name, g.executable, g.method, g.app_id),
             )
-        if apps:
+        if games:
             self.tree.selection_set("0")
 
         self.tree.pack(fill="both", expand=True, padx=12, pady=(0, 10))
@@ -304,40 +268,44 @@ class RunningAppsDialog(tk.Toplevel):
             bg=ACCENT_INDIGO, hover_bg=ACCENT_INDIGO_HOVER,
         ).pack(side="right", padx=(0, 8))
 
-        self.geometry("640x380")
+        self.geometry("660x360")
         self.bind("<Escape>", lambda _e: self.destroy())
 
     def _on_capture(self) -> None:
         sel = self.tree.selection()
         if not sel:
             return
-        idx = int(sel[0])
-        self.result = self._apps[idx]
+        self.result = self._games[int(sel[0])]
         self.destroy()
 
 
 class GameLauncherApp(tk.Tk):
-    """Main desktop window for Game Detector & Timed Launcher."""
+    """Main desktop window for Discord Game Status & Steam Search."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Game Detector & Timed Launcher")
+        self.title("Discord Game Status & Detector")
         self.configure(bg=BG_WINDOW)
-        self.geometry("1180x690")
-        self.minsize(980, 600)
+        self.geometry("1200x710")
+        self.minsize(1000, 620)
 
         self.store = GameLibraryStore()
-        self.detector = GameDetector()
-        self.launcher = TimedGameLauncher()
+        self.catalog = GameCatalogService()
+        self.detector = GameDetector(catalog=self.catalog)
+        self.status_manager = TimedStatusManager(catalog=self.catalog)
 
         self.active_detected: DetectedProcess | None = None
         self.method_filter = "All"
+        self.active_tab = "library"  # "library" or "steam_search"
         self.queue_ids: list[str] = []
+        self.steam_results: list[CatalogGame] = []
+
         self.auto_detect_var = tk.BooleanVar(value=True)
         self.search_var = tk.StringVar(value="")
+        self.steam_query_var = tk.StringVar(value="")
         self.duration_hours_var = tk.StringVar(value="0")
         self.duration_mins_var = tk.StringVar(value="30")
-        self.status_var = tk.StringVar(value="Ready.")
+        self.status_var = tk.StringVar(value="Loading Discord game catalog...")
 
         self._configure_ttk_styles()
         self._build_ui()
@@ -346,11 +314,29 @@ class GameLauncherApp(tk.Tk):
         self.search_var.trace_add("write", lambda *_: self.refresh_library_table())
         self.refresh_library_table()
         self.refresh_queue_ui()
-        self.scan_active_game(silent=True)
+
+        # Load Discord detectable catalog in background so UI starts instantly
+        threading.Thread(target=self._load_catalog_bg, daemon=True).start()
 
         self.after(3000, self._poll_detector_loop)
         self.after(500, self._tick_timer_loop)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _load_catalog_bg(self) -> None:
+        try:
+            count = self.catalog.load_or_fetch()
+            self.after(0, lambda: self._on_catalog_loaded(count))
+        except Exception as exc:
+            self.after(
+                0,
+                lambda: self.status_var.set(
+                    f"Ready (offline mode — could not load Discord catalog: {exc})"
+                ),
+            )
+
+    def _on_catalog_loaded(self, count: int) -> None:
+        self.status_var.set(f"Loaded {count:,} Discord games. Ready!")
+        self.scan_active_game(silent=True)
 
     def _configure_ttk_styles(self) -> None:
         style = ttk.Style(self)
@@ -418,7 +404,7 @@ class GameLauncherApp(tk.Tk):
 
         self.det_info_lbl = tk.Label(
             left_det,
-            text="No active game detected yet. Launch a game or click 'Pick Running App...'.",
+            text="No running game with an App ID detected. Open a game or use 'Search Steam'.",
             bg=BG_CARD,
             fg=TEXT_SECONDARY,
             font=(FONT_FAMILY, 9),
@@ -431,7 +417,7 @@ class GameLauncherApp(tk.Tk):
 
         _make_button(right_det, "Scan Now", self.scan_active_game).pack(side="left", padx=(0, 6))
         _make_button(
-            right_det, "Pick Running App...", self.open_running_apps_picker
+            right_det, "Running Games...", self.open_running_games_picker
         ).pack(side="left", padx=(0, 6))
         self.capture_btn = _make_button(
             right_det, "+ Capture & Save", self.capture_active_game,
@@ -442,126 +428,43 @@ class GameLauncherApp(tk.Tk):
         # ── Main Two-Column Content Area ──────────────────────────────────────
         body = tk.Frame(self, bg=BG_WINDOW)
         body.pack(fill="both", expand=True, padx=14, pady=(0, 8))
-        body.columnconfigure(0, weight=20, uniform="cols")
+        body.columnconfigure(0, weight=21, uniform="cols")
         body.columnconfigure(1, weight=10, uniform="cols")
         body.rowconfigure(0, weight=1)
 
-        # ── Left Card: Games Library ──────────────────────────────────────────
+        # ── Left Card: Library + Search Steam Tabs ────────────────────────────
         lib_card = tk.Frame(body, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
         lib_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
-        # Library header
-        lib_hdr = tk.Frame(lib_card, bg=BG_CARD)
-        lib_hdr.pack(fill="x", padx=14, pady=(12, 8))
-        tk.Label(
-            lib_hdr, text="Games Library", bg=BG_CARD, fg=TEXT_PRIMARY,
-            font=(FONT_FAMILY, 12, "bold"),
-        ).pack(side="left")
+        # Top tab switcher bar
+        tab_bar = tk.Frame(lib_card, bg=BG_CARD)
+        tab_bar.pack(fill="x", padx=14, pady=(12, 8))
+
+        self.tab_lib_btn = _make_button(
+            tab_bar, "Games Library", lambda: self.switch_left_tab("library"),
+            bg=ACCENT_INDIGO, hover_bg=ACCENT_INDIGO_HOVER, padx=14, pady=6,
+        )
+        self.tab_lib_btn.pack(side="left", padx=(0, 6))
+
+        self.tab_steam_btn = _make_button(
+            tab_bar, "Search Steam", lambda: self.switch_left_tab("steam_search"),
+            bg=BG_SURFACE, hover_bg=BG_SURFACE_HOVER, padx=14, pady=6,
+        )
+        self.tab_steam_btn.pack(side="left")
+
         self.count_lbl = tk.Label(
-            lib_hdr, text="Showing 0 / 0", bg=BG_CARD, fg=TEXT_MUTED,
+            tab_bar, text="Showing 0 / 0", bg=BG_CARD, fg=TEXT_MUTED,
             font=(FONT_FAMILY, 9),
         )
         self.count_lbl.pack(side="right")
 
-        # Search + Filter pills
-        toolbar = tk.Frame(lib_card, bg=BG_CARD)
-        toolbar.pack(fill="x", padx=14, pady=(0, 10))
+        # Container for swappable left views
+        self.left_views = tk.Frame(lib_card, bg=BG_CARD)
+        self.left_views.pack(fill="both", expand=True)
 
-        search_box = tk.Frame(
-            toolbar, bg=BG_SURFACE, highlightbackground=BORDER, highlightthickness=1
-        )
-        search_box.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        search_entry = tk.Entry(
-            search_box,
-            textvariable=self.search_var,
-            bg=BG_SURFACE,
-            fg=TEXT_PRIMARY,
-            insertbackground=TEXT_PRIMARY,
-            relief="flat",
-            font=(FONT_FAMILY, 10),
-        )
-        search_entry.pack(side="left", fill="x", expand=True, padx=8, ipady=5)
-        tk.Button(
-            search_box, text="×", command=lambda: self.search_var.set(""),
-            bg=BG_SURFACE, fg=TEXT_MUTED, activebackground=BG_SURFACE,
-            activeforeground=TEXT_PRIMARY, relief="flat", bd=0, cursor="hand2",
-            font=(FONT_FAMILY, 11), padx=6,
-        ).pack(side="right")
-
-        self.filter_btns: dict[str, tk.Button] = {}
-        for label in ("All", "Exe", "Steam"):
-            btn = _make_button(
-                toolbar, label, lambda m=label: self.set_method_filter(m),
-                padx=12, pady=5,
-            )
-            btn.pack(side="left", padx=(0, 4))
-            self.filter_btns[label] = btn
-        self._update_filter_styles()
-
-        # Table
-        table_wrap = tk.Frame(lib_card, bg=BG_CARD)
-        table_wrap.pack(fill="both", expand=True, padx=14)
-
-        cols = ("idx", "name", "executable", "method", "app_id")
-        self.tree = ttk.Treeview(
-            table_wrap, columns=cols, show="headings", selectmode="extended"
-        )
-        self.tree.heading("idx", text="#")
-        self.tree.heading("name", text="GAME NAME")
-        self.tree.heading("executable", text="EXECUTABLE")
-        self.tree.heading("method", text="METHOD")
-        self.tree.heading("app_id", text="APP ID")
-
-        self.tree.column("idx", width=44, minwidth=36, stretch=False, anchor="w")
-        self.tree.column("name", width=230, minwidth=140, anchor="w")
-        self.tree.column("executable", width=175, minwidth=110, anchor="w")
-        self.tree.column("method", width=76, minwidth=64, stretch=False, anchor="center")
-        self.tree.column("app_id", width=130, minwidth=90, anchor="w")
-
-        self.tree.tag_configure("steam_row", foreground=TEXT_PRIMARY)
-        self.tree.tag_configure("exe_row", foreground=TEXT_PRIMARY)
-
-        scroll = ttk.Scrollbar(
-            table_wrap, orient="vertical", command=self.tree.yview,
-            style="Dark.Vertical.TScrollbar",
-        )
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
-
-        self.tree.bind("<Double-1>", lambda _e: self.add_selected_to_queue())
-        self.tree.bind("<Return>", lambda _e: self.add_selected_to_queue())
-        self.tree.bind("<Delete>", lambda _e: self.delete_selected_games())
-        self.tree.bind("<Button-3>", self._show_table_context_menu)
-
-        # Context menu
-        self.table_menu = tk.Menu(
-            self, tearoff=0, bg=BG_SURFACE, fg=TEXT_PRIMARY,
-            activebackground=ACCENT_INDIGO, activeforeground=TEXT_PRIMARY, bd=0,
-        )
-        self.table_menu.add_command(label="Add to Play Queue", command=self.add_selected_to_queue)
-        self.table_menu.add_command(label="Edit Game...", command=self.edit_selected_game)
-        self.table_menu.add_separator()
-        self.table_menu.add_command(label="Delete Selected", command=self.delete_selected_games)
-
-        # Library footer actions + tip
-        lib_footer = tk.Frame(lib_card, bg=BG_CARD)
-        lib_footer.pack(fill="x", padx=14, pady=(8, 12))
-        tk.Label(
-            lib_footer,
-            text="Tip: Double-click or press Enter to add games to the Play Queue (multi-select supported)",
-            bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 8),
-        ).pack(side="left")
-
-        _make_button(lib_footer, "Delete", self.delete_selected_games, padx=9, pady=4).pack(
-            side="right"
-        )
-        _make_button(lib_footer, "Edit", self.edit_selected_game, padx=9, pady=4).pack(
-            side="right", padx=(0, 6)
-        )
-        _make_button(lib_footer, "+ Manual Add", self.add_manual_game, padx=9, pady=4).pack(
-            side="right", padx=(0, 6)
-        )
+        self._build_library_view(self.left_views)
+        self._build_steam_search_view(self.left_views)
+        self.switch_left_tab("library")
 
         # ── Right Column ──────────────────────────────────────────────────────
         right_col = tk.Frame(body, bg=BG_WINDOW)
@@ -569,14 +472,14 @@ class GameLauncherApp(tk.Tk):
         right_col.rowconfigure(0, weight=1)
         right_col.columnconfigure(0, weight=1)
 
-        # Card 1: Play Queue
+        # Card 1: Status Queue
         queue_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
         queue_card.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
 
         q_hdr = tk.Frame(queue_card, bg=BG_CARD)
         q_hdr.pack(fill="x", padx=14, pady=(12, 8))
         self.queue_title_lbl = tk.Label(
-            q_hdr, text="Play Queue (0)", bg=BG_CARD, fg=TEXT_PRIMARY,
+            q_hdr, text="Status Queue (0)", bg=BG_CARD, fg=TEXT_PRIMARY,
             font=(FONT_FAMILY, 11, "bold"),
         )
         self.queue_title_lbl.pack(side="left")
@@ -595,7 +498,7 @@ class GameLauncherApp(tk.Tk):
 
         self.queue_empty_lbl = tk.Label(
             self.queue_body,
-            text="Queue is empty.\nSelect games on the left and click + Add,\nor launch directly from selection.",
+            text="Queue is empty.\nSelect games on the left and click + Add,\nor press 'Show on Discord' directly.",
             bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 9), justify="center",
         )
         self.queue_listbox = tk.Listbox(
@@ -612,14 +515,14 @@ class GameLauncherApp(tk.Tk):
             activestyle="none",
         )
 
-        # Card 2: Timed Play Controls
+        # Card 2: Timed Discord Status Controls
         play_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
         play_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
 
         tk.Label(
-            play_card, text="Timed Play Controls", bg=BG_CARD, fg=TEXT_PRIMARY,
+            play_card, text="Discord Status Timer", bg=BG_CARD, fg=TEXT_PRIMARY,
             font=(FONT_FAMILY, 11, "bold"), anchor="w",
-        ).pack(fill="x", padx=14, pady=(12, 8))
+        ).pack(fill="x", padx=14, pady=(12, 6))
 
         tk.Label(
             play_card, text="Duration (hours & minutes)", bg=BG_CARD, fg=TEXT_SECONDARY,
@@ -629,24 +532,22 @@ class GameLauncherApp(tk.Tk):
         dur_row = tk.Frame(play_card, bg=BG_CARD)
         dur_row.pack(fill="x", padx=14)
 
-        hrs_entry = tk.Entry(
+        tk.Entry(
             dur_row, textvariable=self.duration_hours_var, width=4,
             bg=BG_SURFACE, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY,
             relief="flat", font=(FONT_FAMILY, 10, "bold"), justify="center",
             highlightbackground=BORDER, highlightthickness=1, highlightcolor=ACCENT_INDIGO,
-        )
-        hrs_entry.pack(side="left", ipady=5)
+        ).pack(side="left", ipady=5)
         tk.Label(dur_row, text="h", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 9)).pack(
             side="left", padx=(4, 8)
         )
 
-        mins_entry = tk.Entry(
+        tk.Entry(
             dur_row, textvariable=self.duration_mins_var, width=5,
             bg=BG_SURFACE, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY,
             relief="flat", font=(FONT_FAMILY, 10, "bold"), justify="center",
             highlightbackground=BORDER, highlightthickness=1, highlightcolor=ACCENT_INDIGO,
-        )
-        mins_entry.pack(side="left", ipady=5)
+        ).pack(side="left", ipady=5)
         tk.Label(dur_row, text="m", bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 9)).pack(
             side="left", padx=(4, 8)
         )
@@ -657,10 +558,9 @@ class GameLauncherApp(tk.Tk):
                 padx=8, pady=5,
             ).pack(side="left", padx=(0, 4))
 
-        # Live timer display
         self.timer_lbl = tk.Label(
             play_card,
-            text="Runs queued or selected games and stops them when time expires.",
+            text="Displays selected game(s) on your Discord status without launching the game.",
             bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 8), anchor="w", wraplength=320,
             justify="left",
         )
@@ -669,20 +569,20 @@ class GameLauncherApp(tk.Tk):
         action_row = tk.Frame(play_card, bg=BG_CARD)
         action_row.pack(fill="x", padx=14, pady=(0, 14))
         self.play_btn = _make_button(
-            action_row, "▶  Play Game(s)", self.start_timed_play,
+            action_row, "▶  Show on Discord", self.start_discord_status,
             bg=ACCENT_GREEN, hover_bg=ACCENT_GREEN_HOVER, font=(FONT_FAMILY, 10, "bold"),
             pady=8,
         )
         self.play_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.stop_btn = _make_button(
-            action_row, "Stop", self.stop_timed_play,
+            action_row, "Stop", self.stop_discord_status,
             bg=BG_SURFACE, hover_bg=BG_SURFACE_HOVER, font=(FONT_FAMILY, 10, "bold"),
             padx=18, pady=8,
         )
         self.stop_btn.pack(side="right")
 
-        # Card 3: Quick Tools & Auto-Detection
+        # Card 3: Detection & Library Tools
         tools_card = tk.Frame(right_col, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
         tools_card.grid(row=2, column=0, sticky="ew")
 
@@ -691,9 +591,9 @@ class GameLauncherApp(tk.Tk):
             font=(FONT_FAMILY, 10, "bold"), anchor="w",
         ).pack(fill="x", padx=14, pady=(12, 6))
 
-        auto_chk = tk.Checkbutton(
+        tk.Checkbutton(
             tools_card,
-            text="Auto-detect currently playing game (every 3s)",
+            text="Auto-detect active game with App ID (every 3s)",
             variable=self.auto_detect_var,
             bg=BG_CARD,
             fg=TEXT_SECONDARY,
@@ -701,8 +601,7 @@ class GameLauncherApp(tk.Tk):
             activebackground=BG_CARD,
             activeforeground=TEXT_PRIMARY,
             font=(FONT_FAMILY, 9),
-        )
-        auto_chk.pack(anchor="w", padx=12, pady=(0, 8))
+        ).pack(anchor="w", padx=12, pady=(0, 8))
 
         _make_button(
             tools_card, "Import Installed Steam Games", self.import_steam_games,
@@ -710,11 +609,258 @@ class GameLauncherApp(tk.Tk):
         ).pack(fill="x", padx=14, pady=(0, 12))
 
         # ── Bottom Status Bar ─────────────────────────────────────────────────
-        status_bar = tk.Label(
+        tk.Label(
             self, textvariable=self.status_var, bg=BG_WINDOW, fg=TEXT_MUTED,
             font=(FONT_FAMILY, 8), anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 8))
+
+    def _build_library_view(self, parent: tk.Widget) -> None:
+        self.library_frame = tk.Frame(parent, bg=BG_CARD)
+
+        # Search + Filter pills
+        toolbar = tk.Frame(self.library_frame, bg=BG_CARD)
+        toolbar.pack(fill="x", padx=14, pady=(0, 10))
+
+        search_box = tk.Frame(
+            toolbar, bg=BG_SURFACE, highlightbackground=BORDER, highlightthickness=1
         )
-        status_bar.pack(fill="x", padx=16, pady=(0, 8))
+        search_box.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        tk.Entry(
+            search_box,
+            textvariable=self.search_var,
+            bg=BG_SURFACE,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            font=(FONT_FAMILY, 10),
+        ).pack(side="left", fill="x", expand=True, padx=8, ipady=5)
+        tk.Button(
+            search_box, text="×", command=lambda: self.search_var.set(""),
+            bg=BG_SURFACE, fg=TEXT_MUTED, activebackground=BG_SURFACE,
+            activeforeground=TEXT_PRIMARY, relief="flat", bd=0, cursor="hand2",
+            font=(FONT_FAMILY, 11), padx=6,
+        ).pack(side="right")
+
+        self.filter_btns: dict[str, tk.Button] = {}
+        for label in ("All", "Exe", "Steam"):
+            btn = _make_button(
+                toolbar, label, lambda m=label: self.set_method_filter(m),
+                padx=12, pady=5,
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self.filter_btns[label] = btn
+        self._update_filter_styles()
+
+        # Table
+        table_wrap = tk.Frame(self.library_frame, bg=BG_CARD)
+        table_wrap.pack(fill="both", expand=True, padx=14)
+
+        cols = ("idx", "name", "executable", "method", "app_id")
+        self.tree = ttk.Treeview(
+            table_wrap, columns=cols, show="headings", selectmode="extended"
+        )
+        self.tree.heading("idx", text="#")
+        self.tree.heading("name", text="GAME NAME")
+        self.tree.heading("executable", text="EXECUTABLE")
+        self.tree.heading("method", text="METHOD")
+        self.tree.heading("app_id", text="APP ID")
+
+        self.tree.column("idx", width=44, minwidth=36, stretch=False, anchor="w")
+        self.tree.column("name", width=230, minwidth=140, anchor="w")
+        self.tree.column("executable", width=165, minwidth=100, anchor="w")
+        self.tree.column("method", width=72, minwidth=64, stretch=False, anchor="center")
+        self.tree.column("app_id", width=155, minwidth=110, anchor="w")
+
+        scroll = ttk.Scrollbar(
+            table_wrap, orient="vertical", command=self.tree.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self.tree.bind("<Double-1>", lambda _e: self.add_selected_to_queue())
+        self.tree.bind("<Return>", lambda _e: self.add_selected_to_queue())
+        self.tree.bind("<Delete>", lambda _e: self.delete_selected_games())
+        self.tree.bind("<Button-3>", self._show_table_context_menu)
+
+        self.table_menu = tk.Menu(
+            self, tearoff=0, bg=BG_SURFACE, fg=TEXT_PRIMARY,
+            activebackground=ACCENT_INDIGO, activeforeground=TEXT_PRIMARY, bd=0,
+        )
+        self.table_menu.add_command(label="Add to Status Queue", command=self.add_selected_to_queue)
+        self.table_menu.add_command(label="Edit Game...", command=self.edit_selected_game)
+        self.table_menu.add_separator()
+        self.table_menu.add_command(label="Delete Selected", command=self.delete_selected_games)
+
+        lib_footer = tk.Frame(self.library_frame, bg=BG_CARD)
+        lib_footer.pack(fill="x", padx=14, pady=(8, 12))
+        tk.Label(
+            lib_footer,
+            text="Tip: Double-click or press Enter to add games to the Status Queue",
+            bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 8),
+        ).pack(side="left")
+
+        _make_button(lib_footer, "Delete", self.delete_selected_games, padx=9, pady=4).pack(
+            side="right"
+        )
+        _make_button(lib_footer, "Edit", self.edit_selected_game, padx=9, pady=4).pack(
+            side="right", padx=(0, 6)
+        )
+        _make_button(lib_footer, "+ Manual Add", self.add_manual_game, padx=9, pady=4).pack(
+            side="right", padx=(0, 6)
+        )
+
+    def _build_steam_search_view(self, parent: tk.Widget) -> None:
+        self.steam_frame = tk.Frame(parent, bg=BG_CARD)
+
+        search_row = tk.Frame(self.steam_frame, bg=BG_CARD)
+        search_row.pack(fill="x", padx=14, pady=(0, 10))
+
+        box = tk.Frame(search_row, bg=BG_SURFACE, highlightbackground=BORDER, highlightthickness=1)
+        box.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.steam_entry = tk.Entry(
+            box,
+            textvariable=self.steam_query_var,
+            bg=BG_SURFACE,
+            fg=TEXT_PRIMARY,
+            insertbackground=TEXT_PRIMARY,
+            relief="flat",
+            font=(FONT_FAMILY, 10),
+        )
+        self.steam_entry.pack(side="left", fill="x", expand=True, padx=8, ipady=5)
+        self.steam_entry.bind("<Return>", lambda _e: self.run_steam_search())
+        tk.Button(
+            box, text="×", command=lambda: self.steam_query_var.set(""),
+            bg=BG_SURFACE, fg=TEXT_MUTED, activebackground=BG_SURFACE,
+            activeforeground=TEXT_PRIMARY, relief="flat", bd=0, cursor="hand2",
+            font=(FONT_FAMILY, 11), padx=6,
+        ).pack(side="right")
+
+        self.steam_search_btn = _make_button(
+            search_row, "Search Steam", self.run_steam_search,
+            bg=ACCENT_INDIGO, hover_bg=ACCENT_INDIGO_HOVER, padx=14, pady=6,
+        )
+        self.steam_search_btn.pack(side="left")
+
+        table_wrap = tk.Frame(self.steam_frame, bg=BG_CARD)
+        table_wrap.pack(fill="both", expand=True, padx=14)
+
+        cols = ("idx", "name", "executable", "method", "app_id")
+        self.steam_tree = ttk.Treeview(
+            table_wrap, columns=cols, show="headings", selectmode="extended"
+        )
+        self.steam_tree.heading("idx", text="#")
+        self.steam_tree.heading("name", text="GAME NAME")
+        self.steam_tree.heading("executable", text="EXECUTABLE")
+        self.steam_tree.heading("method", text="METHOD")
+        self.steam_tree.heading("app_id", text="DISCORD APP ID")
+
+        self.steam_tree.column("idx", width=40, minwidth=34, stretch=False, anchor="w")
+        self.steam_tree.column("name", width=240, minwidth=140, anchor="w")
+        self.steam_tree.column("executable", width=155, minwidth=100, anchor="w")
+        self.steam_tree.column("method", width=72, minwidth=64, stretch=False, anchor="center")
+        self.steam_tree.column("app_id", width=160, minwidth=110, anchor="w")
+
+        scroll = ttk.Scrollbar(
+            table_wrap, orient="vertical", command=self.steam_tree.yview,
+            style="Dark.Vertical.TScrollbar",
+        )
+        self.steam_tree.configure(yscrollcommand=scroll.set)
+        self.steam_tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self.steam_tree.bind("<Double-1>", lambda _e: self.save_steam_selection(and_queue=True))
+
+        footer = tk.Frame(self.steam_frame, bg=BG_CARD)
+        footer.pack(fill="x", padx=14, pady=(8, 12))
+        tk.Label(
+            footer,
+            text="Shows closest Steam & Discord matches. Double-click to save & add to Queue.",
+            bg=BG_CARD, fg=TEXT_MUTED, font=(FONT_FAMILY, 8),
+        ).pack(side="left")
+
+        _make_button(
+            footer, "+ Save & Queue", lambda: self.save_steam_selection(and_queue=True),
+            bg=ACCENT_INDIGO, hover_bg=ACCENT_INDIGO_HOVER, padx=10, pady=4,
+        ).pack(side="right")
+        _make_button(
+            footer, "+ Save to Library", lambda: self.save_steam_selection(and_queue=False),
+            padx=10, pady=4,
+        ).pack(side="right", padx=(0, 6))
+
+    def switch_left_tab(self, tab: str) -> None:
+        self.active_tab = tab
+        if tab == "library":
+            self.steam_frame.pack_forget()
+            self.library_frame.pack(fill="both", expand=True)
+            self._set_btn_colors(self.tab_lib_btn, ACCENT_INDIGO, ACCENT_INDIGO_HOVER)
+            self._set_btn_colors(self.tab_steam_btn, BG_SURFACE, BG_SURFACE_HOVER)
+            self.refresh_library_table()
+        else:
+            self.library_frame.pack_forget()
+            self.steam_frame.pack(fill="both", expand=True)
+            self._set_btn_colors(self.tab_steam_btn, ACCENT_INDIGO, ACCENT_INDIGO_HOVER)
+            self._set_btn_colors(self.tab_lib_btn, BG_SURFACE, BG_SURFACE_HOVER)
+            self.count_lbl.configure(text=f"{len(self.steam_results)} search result(s)")
+            self.steam_entry.focus_set()
+
+    def _set_btn_colors(self, btn: tk.Button, bg: str, hover: str) -> None:
+        btn.configure(bg=bg, activebackground=hover)
+        btn._default_bg = bg  # type: ignore[attr-defined]
+        btn._hover_bg = hover  # type: ignore[attr-defined]
+
+    # ── Steam Search ──────────────────────────────────────────────────────────
+
+    def run_steam_search(self) -> None:
+        query = self.steam_query_var.get().strip()
+        if not query:
+            self.status_var.set("Type a game name to search Steam.")
+            return
+        self.status_var.set(f"Searching Steam & Discord catalog for '{query}'...")
+        self.steam_search_btn.configure(state="disabled")
+
+        def _worker() -> None:
+            results = self.catalog.search_steam(query, limit=40)
+            self.after(0, lambda: self._populate_steam_results(query, results))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _populate_steam_results(self, query: str, results: list[CatalogGame]) -> None:
+        self.steam_search_btn.configure(state="normal")
+        self.steam_results = results
+        self.steam_tree.delete(*self.steam_tree.get_children())
+
+        for idx, cg in enumerate(results, start=1):
+            app_display = cg.discord_app_id or (f"Steam:{cg.steam_app_id}" if cg.steam_app_id else "—")
+            self.steam_tree.insert(
+                "", "end", iid=str(idx - 1),
+                values=(idx, cg.name, cg.executable or "—", cg.method, app_display),
+            )
+
+        if self.active_tab == "steam_search":
+            self.count_lbl.configure(text=f"{len(results)} search result(s)")
+        self.status_var.set(f"Found {len(results)} close match(es) for '{query}'.")
+
+    def save_steam_selection(self, and_queue: bool = False) -> None:
+        sel = self.steam_tree.selection()
+        if not sel:
+            self.status_var.set("Select a game from the Steam search results first.")
+            return
+        saved_ids: list[str] = []
+        for iid in sel:
+            idx = int(iid)
+            if 0 <= idx < len(self.steam_results):
+                cg = self.steam_results[idx]
+                entry, _ = self.store.add_or_update(cg.to_game_entry())
+                saved_ids.append(entry.id)
+                if and_queue and entry.id not in self.queue_ids:
+                    self.queue_ids.append(entry.id)
+
+        self.refresh_library_table()
+        self.refresh_queue_ui()
+        action = "Saved and added to queue" if and_queue else "Saved to library"
+        self.status_var.set(f"{action}: {len(saved_ids)} game(s).")
 
     # ── Filter & Library Table ────────────────────────────────────────────────
 
@@ -726,13 +872,9 @@ class GameLauncherApp(tk.Tk):
     def _update_filter_styles(self) -> None:
         for label, btn in self.filter_btns.items():
             if label == self.method_filter:
-                btn.configure(bg=ACCENT_INDIGO, activebackground=ACCENT_INDIGO_HOVER)
-                btn._default_bg = ACCENT_INDIGO  # type: ignore[attr-defined]
-                btn._hover_bg = ACCENT_INDIGO_HOVER  # type: ignore[attr-defined]
+                self._set_btn_colors(btn, ACCENT_INDIGO, ACCENT_INDIGO_HOVER)
             else:
-                btn.configure(bg=BG_SURFACE, activebackground=BG_SURFACE_HOVER)
-                btn._default_bg = BG_SURFACE  # type: ignore[attr-defined]
-                btn._hover_bg = BG_SURFACE_HOVER  # type: ignore[attr-defined]
+                self._set_btn_colors(btn, BG_SURFACE, BG_SURFACE_HOVER)
 
     def refresh_library_table(self) -> None:
         selected = set(self.tree.selection())
@@ -740,16 +882,15 @@ class GameLauncherApp(tk.Tk):
 
         filtered = self.store.filter_games(self.search_var.get(), self.method_filter)
         total = len(self.store.games)
-        self.count_lbl.configure(text=f"Showing {len(filtered):,} / {total:,}")
+        if self.active_tab == "library":
+            self.count_lbl.configure(text=f"Showing {len(filtered):,} / {total:,}")
 
         for idx, game in enumerate(filtered, start=1):
-            tag = "steam_row" if game.method.lower() == "steam" else "exe_row"
             self.tree.insert(
                 "",
                 "end",
                 iid=game.id,
                 values=(idx, game.name, game.executable or "—", game.method, game.app_id or "—"),
-                tags=(tag,),
             )
 
         restorable = [gid for gid in selected if self.tree.exists(gid)]
@@ -763,7 +904,7 @@ class GameLauncherApp(tk.Tk):
         if self.tree.selection():
             self.table_menu.tk_popup(event.x_root, event.y_root)
 
-    # ── Game Detection & Capture ──────────────────────────────────────────────
+    # ── Game Detection (strictly games with App ID only) ──────────────────────
 
     def scan_active_game(self, silent: bool = False) -> None:
         detected = self.detector.detect_active_game()
@@ -773,25 +914,26 @@ class GameLauncherApp(tk.Tk):
             self.det_dot.configure(fg=ACCENT_GREEN)
             badge_fg = BADGE_STEAM_FG if detected.method == "Steam" else BADGE_EXE_FG
             self.det_badge.configure(text=detected.method, fg=badge_fg)
-            app_id_text = detected.app_id if detected.app_id else "N/A"
             self.det_info_lbl.configure(
                 text=(
                     f"{detected.name}   •   Exe: {detected.executable}   •   "
-                    f"Method: {detected.method}   •   App ID: {app_id_text}"
+                    f"Method: {detected.method}   •   App ID: {detected.app_id}"
                 ),
                 fg=TEXT_PRIMARY,
             )
             if not silent:
-                self.status_var.set(f"Detected active game: {detected.name} ({detected.executable})")
+                self.status_var.set(
+                    f"Detected game: {detected.name} (App ID: {detected.app_id})"
+                )
         else:
             self.det_dot.configure(fg=TEXT_MUTED)
             self.det_badge.configure(text="Idle", fg=TEXT_MUTED)
             self.det_info_lbl.configure(
-                text="No active game detected. Launch a game or click 'Pick Running App...'.",
+                text="No running game with an App ID detected. Open a game or use 'Search Steam'.",
                 fg=TEXT_SECONDARY,
             )
             if not silent:
-                self.status_var.set("No active game detected.")
+                self.status_var.set("No running games with an App ID detected.")
 
     def _poll_detector_loop(self) -> None:
         if self.auto_detect_var.get():
@@ -802,39 +944,41 @@ class GameLauncherApp(tk.Tk):
         if not self.active_detected:
             self.scan_active_game(silent=True)
         if not self.active_detected:
-            self.open_running_apps_picker()
+            self.open_running_games_picker()
             return
         entry, added = self.store.add_or_update(self.active_detected.to_game_entry())
-        self.refresh_library_table()
+        self.switch_left_tab("library")
         if self.tree.exists(entry.id):
             self.tree.selection_set(entry.id)
             self.tree.see(entry.id)
         verb = "Captured and saved" if added else "Updated existing entry"
-        self.status_var.set(f"{verb}: {entry.name} ({entry.method}, App ID: {entry.app_id or 'N/A'})")
+        self.status_var.set(f"{verb}: {entry.name} (App ID: {entry.app_id})")
 
-    def open_running_apps_picker(self) -> None:
-        apps = self.detector.detect_running_apps(include_all_windowed=True)
-        if not apps:
+    def open_running_games_picker(self) -> None:
+        games = self.detector.detect_running_games()
+        if not games:
             messagebox.showinfo(
-                "No Running Apps",
-                "No visible running applications were found to capture.",
+                "No Running Games Detected",
+                "No currently running games with an App ID were found.\n"
+                "(Non-game apps like Spotify and browsers are hidden.)\n\n"
+                "Tip: You can also find any game using the 'Search Steam' tab!",
                 parent=self,
             )
             return
-        dlg = RunningAppsDialog(self, apps)
+        dlg = RunningGamesDialog(self, games)
         self.wait_window(dlg)
         if dlg.result:
             entry, added = self.store.add_or_update(dlg.result.to_game_entry())
-            self.refresh_library_table()
+            self.switch_left_tab("library")
             if self.tree.exists(entry.id):
                 self.tree.selection_set(entry.id)
                 self.tree.see(entry.id)
             verb = "Captured" if added else "Updated"
-            self.status_var.set(f"{verb}: {entry.name} ({entry.executable})")
+            self.status_var.set(f"{verb}: {entry.name} (App ID: {entry.app_id})")
 
     def import_steam_games(self) -> None:
         self.detector.refresh_catalog()
-        found = self.detector.steam_catalog.scan_installed_games()
+        found = self.detector.steam_catalog.scan_installed_games(catalog=self.catalog)
         if not found:
             messagebox.showinfo(
                 "Steam Import",
@@ -900,9 +1044,12 @@ class GameLauncherApp(tk.Tk):
         self.refresh_queue_ui()
         self.status_var.set(f"Removed {removed} game(s) from library.")
 
-    # ── Play Queue Management ─────────────────────────────────────────────────
+    # ── Status Queue Management ───────────────────────────────────────────────
 
     def add_selected_to_queue(self) -> None:
+        if self.active_tab == "steam_search":
+            self.save_steam_selection(and_queue=True)
+            return
         sel = list(self.tree.selection())
         if not sel:
             self.status_var.set("Select one or more games on the left first.")
@@ -914,7 +1061,7 @@ class GameLauncherApp(tk.Tk):
                 added += 1
         self.refresh_queue_ui()
         if added:
-            self.status_var.set(f"Added {added} game(s) to Play Queue.")
+            self.status_var.set(f"Added {added} game(s) to Status Queue.")
 
     def remove_from_queue(self) -> None:
         indices = list(self.queue_listbox.curselection())
@@ -930,10 +1077,9 @@ class GameLauncherApp(tk.Tk):
         self.refresh_queue_ui()
 
     def refresh_queue_ui(self) -> None:
-        # Prune any deleted games
         valid_ids = [gid for gid in self.queue_ids if self.store.get_by_id(gid) is not None]
         self.queue_ids = valid_ids
-        self.queue_title_lbl.configure(text=f"Play Queue ({len(valid_ids)})")
+        self.queue_title_lbl.configure(text=f"Status Queue ({len(valid_ids)})")
 
         self.queue_listbox.delete(0, "end")
         if not valid_ids:
@@ -947,7 +1093,7 @@ class GameLauncherApp(tk.Tk):
                     self.queue_listbox.insert("end", f"  {g.name}  [{g.method}]")
             self.queue_listbox.pack(fill="both", expand=True)
 
-    # ── Timed Play Controls ───────────────────────────────────────────────────
+    # ── Timed Discord Status Controls ─────────────────────────────────────────
 
     def _set_duration_minutes(self, total_minutes: int) -> None:
         hours, mins = divmod(total_minutes, 60)
@@ -964,21 +1110,25 @@ class GameLauncherApp(tk.Tk):
             return None
         return (hours * 3600) + (mins * 60)
 
-    def _resolve_games_to_play(self) -> list[GameEntry]:
-        target_ids = self.queue_ids if self.queue_ids else list(self.tree.selection())
-        games: list[GameEntry] = []
-        for gid in target_ids:
-            g = self.store.get_by_id(gid)
-            if g:
-                games.append(g)
-        return games
+    def _resolve_target_games(self) -> list[GameEntry]:
+        if self.queue_ids:
+            return [g for gid in self.queue_ids if (g := self.store.get_by_id(gid))]
+        if self.active_tab == "steam_search":
+            sel = self.steam_tree.selection()
+            entries: list[GameEntry] = []
+            for iid in sel:
+                idx = int(iid)
+                if 0 <= idx < len(self.steam_results):
+                    entries.append(self.steam_results[idx].to_game_entry())
+            return entries
+        return [g for gid in self.tree.selection() if (g := self.store.get_by_id(gid))]
 
-    def start_timed_play(self) -> None:
-        games = self._resolve_games_to_play()
+    def start_discord_status(self) -> None:
+        games = self._resolve_target_games()
         if not games:
             messagebox.showinfo(
                 "No Game Selected",
-                "Select one or more games in the Games Library or add them to the Play Queue.",
+                "Select a game in Games Library / Search Steam, or add games to the Status Queue.",
                 parent=self,
             )
             return
@@ -992,65 +1142,52 @@ class GameLauncherApp(tk.Tk):
             )
             return
 
-        session, errors = self.launcher.start_session(games, duration_sec)
+        session, errors = self.status_manager.start_session(games, duration_sec)
         if errors:
-            messagebox.showwarning(
-                "Launch Warning",
-                "\n".join(errors),
-                parent=self,
-            )
+            messagebox.showwarning("Discord Status Warning", "\n\n".join(errors), parent=self)
 
         if session.active:
-            names = ", ".join(item.game.name for item in session.launched)
-            self.stop_btn.configure(bg=ACCENT_RED, activebackground=ACCENT_RED_HOVER)
-            self.stop_btn._default_bg = ACCENT_RED  # type: ignore[attr-defined]
-            self.stop_btn._hover_bg = ACCENT_RED_HOVER  # type: ignore[attr-defined]
-            self.status_var.set(f"Launched: {names}")
+            names = ", ".join(item.game.name for item in session.presences)
+            self._set_btn_colors(self.stop_btn, ACCENT_RED, ACCENT_RED_HOVER)
+            self.status_var.set(f"Showing on Discord: {names}")
             self._update_timer_display()
 
-    def stop_timed_play(self, auto_expired: bool = False) -> None:
-        if not self.launcher.is_running:
+    def stop_discord_status(self, auto_expired: bool = False) -> None:
+        if not self.status_manager.is_running:
             return
-        closed = self.launcher.stop_session()
-        self.stop_btn.configure(bg=BG_SURFACE, activebackground=BG_SURFACE_HOVER)
-        self.stop_btn._default_bg = BG_SURFACE  # type: ignore[attr-defined]
-        self.stop_btn._hover_bg = BG_SURFACE_HOVER  # type: ignore[attr-defined]
+        self.status_manager.stop_session()
+        self._set_btn_colors(self.stop_btn, BG_SURFACE, BG_SURFACE_HOVER)
         self.timer_lbl.configure(
-            text="Runs queued or selected games and stops them when time expires.",
+            text="Displays selected game(s) on your Discord status without launching the game.",
             fg=TEXT_MUTED,
         )
         if auto_expired:
-            self.status_var.set(f"Timer finished — stopped active game session ({closed} process(es)).")
+            self.status_var.set("Timer finished — cleared Discord status.")
         else:
-            self.status_var.set(f"Stopped active game session ({closed} process(es)).")
+            self.status_var.set("Stopped — cleared Discord status.")
 
     def _update_timer_display(self) -> None:
-        session = self.launcher.session
+        session = self.status_manager.session
         if not session or not session.active:
             return
         rem = session.remaining_seconds
         hrs, rem_m = divmod(rem, 3600)
         mins, secs = divmod(rem_m, 60)
-        names = ", ".join(item.game.name for item in session.launched)
+        names = ", ".join(item.game.name for item in session.presences)
         self.timer_lbl.configure(
-            text=f"Running ({hrs:02d}:{mins:02d}:{secs:02d} remaining): {names}",
+            text=f"Showing on Discord ({hrs:02d}:{mins:02d}:{secs:02d} left): {names}",
             fg=ACCENT_GREEN,
         )
 
     def _tick_timer_loop(self) -> None:
-        if self.launcher.is_running and self.launcher.session:
-            if self.launcher.session.remaining_seconds <= 0:
-                self.stop_timed_play(auto_expired=True)
+        if self.status_manager.is_running and self.status_manager.session:
+            if self.status_manager.session.remaining_seconds <= 0:
+                self.stop_discord_status(auto_expired=True)
             else:
                 self._update_timer_display()
         self.after(500, self._tick_timer_loop)
 
     def _on_close(self) -> None:
-        if self.launcher.is_running:
-            if messagebox.askyesno(
-                "Active Session",
-                "A timed game session is currently running. Stop the game(s) before closing?",
-                parent=self,
-            ):
-                self.launcher.stop_session()
+        if self.status_manager.is_running:
+            self.status_manager.stop_session()
         self.destroy()

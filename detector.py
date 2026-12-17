@@ -1,4 +1,4 @@
-"""Windows game process detector and Steam metadata resolver (zero external deps)."""
+"""Windows game process detector and Steam/Discord metadata resolver (zero external deps)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 import winreg
 
+from catalog import GameCatalogService
 from models import DetectedProcess, GameEntry
 
 # Win32 constants
@@ -16,7 +17,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x00000002
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
-# Common non-game Windows/system/utility executables to exclude from auto-detection
+# Non-game apps/utilities that should never show up as games (even if in a catalog)
 IGNORED_EXECUTABLES = {
     "explorer.exe",
     "dwm.exe",
@@ -41,6 +42,7 @@ IGNORED_EXECUTABLES = {
     "firefox.exe",
     "brave.exe",
     "opera.exe",
+    "opera_gx.exe",
     "discord.exe",
     "discordptb.exe",
     "discordcanary.exe",
@@ -57,6 +59,7 @@ IGNORED_EXECUTABLES = {
     "spotify.exe",
     "obs64.exe",
     "obs32.exe",
+    "vlc.exe",
     "nvidia overlay.exe",
     "nvcontainer.exe",
     "lockapp.exe",
@@ -75,19 +78,8 @@ IGNORED_EXECUTABLES = {
     "dllhost.exe",
     "sihost.exe",
     "ctfmon.exe",
+    "gamelauncher.exe",
 }
-
-GAME_PATH_HINTS = (
-    "\\steamapps\\common\\",
-    "\\epic games\\",
-    "\\riot games\\",
-    "\\gog games\\",
-    "\\xboxgames\\",
-    "\\ubisoft game launcher\\games\\",
-    "\\ea games\\",
-    "\\origin games\\",
-    "\\games\\",
-)
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -123,29 +115,6 @@ def get_process_exe_path(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
-def list_all_processes() -> list[tuple[int, str, str]]:
-    """Return list of (pid, exe_name, exe_path) for running processes."""
-    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if snapshot == INVALID_HANDLE_VALUE:
-        return []
-    results: list[tuple[int, str, str]] = []
-    try:
-        entry = PROCESSENTRY32W()
-        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-        if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
-            return []
-        while True:
-            pid = entry.th32ProcessID
-            exe_name = entry.szExeFile
-            exe_path = get_process_exe_path(pid)
-            results.append((pid, exe_name, exe_path))
-            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
-                break
-    finally:
-        kernel32.CloseHandle(snapshot)
-    return results
-
-
 def get_visible_window_processes() -> dict[int, tuple[str, bool]]:
     """Return {pid: (window_title, is_foreground)} for visible top-level windows."""
     fg_hwnd = user32.GetForegroundWindow()
@@ -154,7 +123,6 @@ def get_visible_window_processes() -> dict[int, tuple[str, bool]]:
         user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
 
     windows: dict[int, tuple[str, bool]] = {}
-
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -172,7 +140,6 @@ def get_visible_window_processes() -> dict[int, tuple[str, bool]]:
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         pid_val = pid.value
         is_fg = pid_val == fg_pid.value
-        # Keep foreground or longest non-empty title per PID
         if pid_val not in windows or is_fg or len(title) > len(windows[pid_val][0]):
             windows[pid_val] = (title, is_fg)
         return True
@@ -218,7 +185,6 @@ def get_steam_root() -> Path | None:
 
 
 def _parse_steam_library_folders(steam_root: Path) -> list[Path]:
-    """Parse Steam's libraryfolders.vdf to discover all steamapps directories."""
     libraries: list[Path] = []
     main_apps = steam_root / "steamapps"
     if main_apps.is_dir():
@@ -251,8 +217,8 @@ class SteamCatalog:
     """Indexes installed Steam games from local appmanifest_*.acf files."""
 
     def __init__(self) -> None:
-        self.by_install_path: dict[str, tuple[str, str]] = {}  # lower path -> (appid, name)
-        self.by_appid: dict[str, tuple[str, Path]] = {}  # appid -> (name, install_dir)
+        self.by_install_path: dict[str, tuple[str, str]] = {}
+        self.by_appid: dict[str, tuple[str, Path]] = {}
         self.refresh()
 
     def refresh(self) -> None:
@@ -279,7 +245,6 @@ class SteamCatalog:
                 self.by_appid[appid] = (name, full_dir)
 
     def match_exe_path(self, exe_path: str) -> tuple[str, str] | None:
-        """If exe_path belongs to an installed Steam game, return (appid, name)."""
         if not exe_path:
             return None
         norm_exe = os.path.normcase(os.path.abspath(exe_path))
@@ -289,21 +254,29 @@ class SteamCatalog:
                 return info
         return None
 
-    def scan_installed_games(self) -> list[GameEntry]:
-        """Return GameEntry list for all installed Steam games with a detected main .exe."""
+    def scan_installed_games(self, catalog: GameCatalogService | None = None) -> list[GameEntry]:
+        """Return GameEntry list for installed Steam games, preferring Discord App IDs."""
         entries: list[GameEntry] = []
-        for appid, (name, install_dir) in sorted(
+        for steam_appid, (name, install_dir) in sorted(
             self.by_appid.items(), key=lambda kv: kv[1][0].lower()
         ):
             if name.lower().startswith("steamworks common redistributables"):
                 continue
             exe_file = _guess_main_executable(install_dir, name)
+            exe_name = exe_file.name if exe_file else ""
+            discord_match = None
+            if catalog and catalog.loaded:
+                if exe_name:
+                    discord_match = catalog.match_by_executable(exe_name)
+                if not discord_match:
+                    discord_match = catalog.match_by_name(name)
+
             entries.append(
                 GameEntry(
-                    name=name,
-                    executable=exe_file.name if exe_file else "",
+                    name=discord_match.name if discord_match else name,
+                    executable=exe_name or (discord_match.executable if discord_match else ""),
                     method="Steam",
-                    app_id=appid,
+                    app_id=discord_match.discord_app_id if discord_match else steam_appid,
                     exe_path=str(exe_file) if exe_file else "",
                 )
             )
@@ -311,13 +284,11 @@ class SteamCatalog:
 
 
 def _guess_main_executable(install_dir: Path, game_name: str) -> Path | None:
-    """Best-effort heuristic to find the main .exe inside a game's install folder."""
     if not install_dir.is_dir():
         return None
     skip_words = ("unins", "crash", "redist", "setup", "vcredist", "dxsetup", "updater", "helper")
     candidates: list[Path] = []
     try:
-        # Check root and up to 2 levels deep
         for pattern in ("*.exe", "*/*.exe", "*/*/*.exe"):
             for p in install_dir.glob(pattern):
                 low = p.name.lower()
@@ -348,7 +319,6 @@ def _guess_main_executable(install_dir: Path, game_name: str) -> Path | None:
 
 
 def _find_steam_appid_txt(exe_path: str) -> str:
-    """Check for steam_appid.txt next to the executable or one directory above."""
     if not exe_path:
         return ""
     exe_dir = Path(exe_path).parent
@@ -364,28 +334,19 @@ def _find_steam_appid_txt(exe_path: str) -> str:
     return ""
 
 
-def _clean_game_name(window_title: str, exe_name: str) -> str:
-    if window_title:
-        # Strip trailing version/FPS tags if overly noisy, keep readable title
-        cleaned = window_title.strip()
-        if cleaned:
-            return cleaned
-    stem = Path(exe_name).stem
-    return stem.replace("_", " ").replace("-", " ").strip() or exe_name
-
-
 class GameDetector:
-    """Detects currently running games and windowed applications on Windows."""
+    """Detects currently running games that have a valid Discord or Steam App ID."""
 
-    def __init__(self) -> None:
+    def __init__(self, catalog: GameCatalogService | None = None) -> None:
         self.steam_catalog = SteamCatalog()
+        self.catalog = catalog
         self.own_pid = os.getpid()
 
     def refresh_catalog(self) -> None:
         self.steam_catalog.refresh()
 
-    def detect_running_apps(self, include_all_windowed: bool = False) -> list[DetectedProcess]:
-        """Return ranked list of detected running games (or all windowed apps)."""
+    def detect_running_games(self) -> list[DetectedProcess]:
+        """Return ONLY running games that have a valid App ID (excludes Spotify, browsers, etc.)."""
         visible_windows = get_visible_window_processes()
         running_steam_appid = get_steam_running_appid()
         detected: list[DetectedProcess] = []
@@ -402,11 +363,10 @@ class GameDetector:
             exe_lower = exe_name.lower()
             path_lower = exe_path.lower()
 
-            if not include_all_windowed:
-                if exe_lower in IGNORED_EXECUTABLES:
-                    continue
-                if path_lower.startswith((r"c:\windows\\", r"c:\windows\system32\\")):
-                    continue
+            if exe_lower in IGNORED_EXECUTABLES:
+                continue
+            if path_lower.startswith((r"c:\windows\\", r"c:\windows\system32\\")):
+                continue
 
             norm_key = os.path.normcase(exe_path)
             if norm_key in seen_paths:
@@ -416,14 +376,16 @@ class GameDetector:
             score = 0
             method = "Exe"
             app_id = ""
-            game_name = _clean_game_name(title, exe_name)
+            game_name = title or Path(exe_name).stem
 
             # 1. Check Steam catalog match
             steam_match = self.steam_catalog.match_exe_path(exe_path)
             if steam_match:
-                app_id, game_name = steam_match
+                steam_id, steam_name = steam_match
+                game_name = steam_name
+                app_id = steam_id
                 method = "Steam"
-                score += 100
+                score += 80
 
             # 2. Check steam_appid.txt next to executable
             if not app_id:
@@ -431,22 +393,31 @@ class GameDetector:
                 if txt_appid:
                     app_id = txt_appid
                     method = "Steam"
-                    score += 80
+                    score += 70
 
             # 3. Check Steam's active RunningAppID in registry
-            if running_steam_appid:
-                if app_id == running_steam_appid:
-                    score += 50
-                elif not app_id and "\\steamapps\\common\\" in path_lower:
+            if running_steam_appid and "\\steamapps\\common\\" in path_lower:
+                if not app_id:
                     app_id = running_steam_appid
                     method = "Steam"
-                    score += 90
-
-            # 4. Path heuristics for non-Steam games
-            if any(hint in path_lower for hint in GAME_PATH_HINTS):
                 score += 40
 
-            # 5. Foreground window bonus
+            # 4. Prefer Discord detectable catalog match (gives exact Discord App ID for status!)
+            if self.catalog and self.catalog.loaded:
+                d_match = self.catalog.match_by_executable(exe_name)
+                if not d_match and steam_match:
+                    d_match = self.catalog.match_by_name(steam_match[1])
+                if d_match and d_match.discord_app_id:
+                    app_id = d_match.discord_app_id
+                    game_name = d_match.name
+                    if method != "Steam":
+                        method = d_match.method
+                    score += 120
+
+            # Strictly require a valid App ID — skip non-game apps (Spotify, browsers, etc.)
+            if not app_id:
+                continue
+
             if is_fg:
                 score += 15
 
@@ -468,8 +439,5 @@ class GameDetector:
         return detected
 
     def detect_active_game(self) -> DetectedProcess | None:
-        """Return the highest-confidence currently running game, if any."""
-        apps = self.detect_running_apps(include_all_windowed=False)
-        if not apps:
-            return None
-        return apps[0]
+        games = self.detect_running_games()
+        return games[0] if games else None

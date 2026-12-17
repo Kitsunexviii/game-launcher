@@ -13,6 +13,7 @@ from detector import GameDetector
 from launcher import TimedStatusManager
 from models import DetectedProcess, GameEntry
 from storage import GameLibraryStore
+import updater
 
 # Color palette inspired by the reference UI
 BG_WINDOW = "#0f111a"
@@ -284,7 +285,7 @@ class GameLauncherApp(tk.Tk):
 
     def __init__(self) -> None:
         super().__init__()
-        self.title("Discord Game Status & Detector")
+        self.title(f"Discord Game Status & Detector  v{updater.CURRENT_VERSION}")
         self.configure(bg=BG_WINDOW)
         self.geometry("1200x710")
         self.minsize(1000, 620)
@@ -317,6 +318,9 @@ class GameLauncherApp(tk.Tk):
 
         # Load Discord detectable catalog in background so UI starts instantly
         threading.Thread(target=self._load_catalog_bg, daemon=True).start()
+
+        # Automatically check GitHub Releases for a newer version shortly after startup
+        self.after(1500, lambda: self.check_for_updates(silent=True))
 
         self.after(3000, self._poll_detector_loop)
         self.after(500, self._tick_timer_loop)
@@ -606,6 +610,15 @@ class GameLauncherApp(tk.Tk):
         _make_button(
             tools_card, "Import Installed Steam Games", self.import_steam_games,
             bg=BG_SURFACE, hover_bg=BG_SURFACE_HOVER, pady=6,
+        ).pack(fill="x", padx=14, pady=(0, 6))
+
+        _make_button(
+            tools_card,
+            f"Check for Updates (v{updater.CURRENT_VERSION})",
+            lambda: self.check_for_updates(silent=False),
+            bg=BG_SURFACE,
+            hover_bg=BG_SURFACE_HOVER,
+            pady=6,
         ).pack(fill="x", padx=14, pady=(0, 12))
 
         # ── Bottom Status Bar ─────────────────────────────────────────────────
@@ -1188,6 +1201,91 @@ class GameLauncherApp(tk.Tk):
         self.after(500, self._tick_timer_loop)
 
     def _on_close(self) -> None:
+        if self.status_manager.is_running:
+            self.status_manager.stop_session()
+        self.destroy()
+
+    # ── GitHub Auto-Updater ───────────────────────────────────────────────────
+
+    def check_for_updates(self, silent: bool = False) -> None:
+        if not silent:
+            self.status_var.set("Checking GitHub for updates...")
+
+        def _worker() -> None:
+            try:
+                info = updater.check_for_update()
+                self.after(0, lambda: self._handle_update_result(info, silent))
+            except Exception as exc:
+                if not silent:
+                    self.after(
+                        0,
+                        lambda: self.status_var.set(f"Update check failed: {exc}"),
+                    )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_update_result(
+        self, info: updater.UpdateInfo | None, silent: bool
+    ) -> None:
+        if not info:
+            if not silent:
+                self.status_var.set(
+                    f"You are already on the latest version (v{updater.CURRENT_VERSION})."
+                )
+                messagebox.showinfo(
+                    "Up to Date",
+                    f"You already have the latest version (v{updater.CURRENT_VERSION}).",
+                    parent=self,
+                )
+            return
+
+        notes_preview = f"\n\nRelease notes:\n{info.notes[:400]}" if info.notes else ""
+        if not updater.is_frozen_exe():
+            if not silent:
+                messagebox.showinfo(
+                    "Update Available",
+                    f"Version {info.tag_name} is available on GitHub!\n"
+                    f"Download it at:\n{info.release_url}{notes_preview}",
+                    parent=self,
+                )
+            return
+
+        proceed = messagebox.askyesno(
+            "Update Available",
+            f"A new version ({info.tag_name}) is available! "
+            f"(You have v{updater.CURRENT_VERSION}.)"
+            f"{notes_preview}\n\n"
+            f"Download and restart automatically now?",
+            parent=self,
+        )
+        if not proceed:
+            self.status_var.set(f"Update {info.tag_name} available on GitHub.")
+            return
+
+        self.status_var.set(f"Downloading {info.tag_name}...")
+
+        def _download_worker() -> None:
+            try:
+                updater.download_and_launch_updater(
+                    info.download_url,
+                    on_progress=lambda pct: self.after(
+                        0, lambda p=pct: self.status_var.set(f"Downloading {info.tag_name}... {p}%")
+                    ),
+                )
+                self.after(0, self._finish_update_and_exit)
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda: messagebox.showerror(
+                        "Update Failed",
+                        f"Could not install update {info.tag_name}:\n{exc}",
+                        parent=self,
+                    ),
+                )
+
+        threading.Thread(target=_download_worker, daemon=True).start()
+
+    def _finish_update_and_exit(self) -> None:
         if self.status_manager.is_running:
             self.status_manager.stop_session()
         self.destroy()
